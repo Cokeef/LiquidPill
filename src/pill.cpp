@@ -40,7 +40,7 @@ namespace ws = winrt::Windows::Storage::Streams;
 
 constexpr float W = 500, H = 116;
 constexpr int MARGIN = 64; // how much desktop round the window the lens may use
-constexpr UINT WM_SHOT = WM_APP + 1, WM_SHOWPILL = WM_APP + 2, WM_TRACE = WM_APP + 3;
+constexpr UINT WM_SHOT = WM_APP + 1, WM_SHOWPILL = WM_APP + 2, WM_TRACE = WM_APP + 3, WM_LEAVE = WM_APP + 4;
 enum Hit { None, Prev, Play, Next, Seek, Close, Cover, Body };
 enum Cmd { CPrev = 1, CPlay = 2, CNext = 4, CSeek = 8 };
 
@@ -52,7 +52,7 @@ float S = 1;
 HANDLE wake, showEv;
 std::atomic<bool> run{true}, shot{false}, over{false}, seeking{false}, dragging{false}, wanted{true};
 std::atomic<LONG> grabX{0}, grabY{0};
-std::atomic<bool> newsOfSong{false}, sounding{false}, ours{false}; // ours: the song is Spotifast's
+std::atomic<bool> newsOfSong{false}, newSessions{false}, sounding{false}, ours{false}; // ours: the song is Spotifast's
 std::atomic<DWORD> playerPid{0};
 // `--demo a.png|b.png`: plays those covers to a drummer of its own, glides, and films itself.
 constexpr int FILM = 300;
@@ -115,7 +115,7 @@ void mediaThread() {
     mc::GlobalSystemMediaTransportControlsSessionManager m{nullptr};
     std::wstring key;
     uint64_t artHash = 0;
-    ULONGLONG hold = 0, freshAt = 0, heardAt = 0, sentAt = 0;
+    ULONGLONG hold = 0, freshAt = 0, heardAt = 0, sentAt = 0, goneAt = 0;
     mc::GlobalSystemMediaTransportControlsSession heard{nullptr}; // the one whose events wake us
     winrt::event_token e1{}, e2{}, e3{};
     auto deaf = [&] {
@@ -124,9 +124,12 @@ void mediaThread() {
     };
     while (run) {
         try {
-            if (!m) m = mc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+            if (!m) {
+                m = mc::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+                m.SessionsChanged([](auto&&, auto&&) { newSessions = true; SetEvent(wake); });
+            }
             auto s = pick(m);
-            if (s && (!heard || GetTickCount64() - heardAt > 10000 || heard.SourceAppUserModelId() != s.SourceAppUserModelId())) {
+            if (s && (!heard || GetTickCount64() - heardAt > 60000 || newSessions.exchange(false) || heard.SourceAppUserModelId() != s.SourceAppUserModelId())) {
                 deaf();
                 heard = s;
                 heardAt = GetTickCount64();
@@ -146,6 +149,11 @@ void mediaThread() {
                 if (c & (CPlay | CSeek)) hold = sentAt + 900; // the player needs a moment to say the same
             }
             if (!s) {
+                if (!goneAt) goneAt = GetTickCount64();
+                if (GetTickCount64() - goneAt < 1500) { // it may only be changing songs
+                    WaitForSingleObject(wake, 60);
+                    continue;
+                }
                 sounding = false;
                 std::lock_guard l(mu);
                 if (song.any) { int no = song.artNo + 1; song = Song{}; song.artNo = no; }
@@ -156,6 +164,11 @@ void mediaThread() {
                 auto p = s.TryGetMediaPropertiesAsync().get();
                 auto t = s.GetTimelineProperties();
                 auto i = s.GetPlaybackInfo();
+                if (!p || !t || !i) { // between two songs it may have no answer yet
+                    WaitForSingleObject(wake, 60);
+                    continue;
+                }
+                goneAt = 0;
                 std::wstring who(s.SourceAppUserModelId());
                 for (auto& q : who) q = wchar_t(towlower(q));
                 ours = who.find(L"spotifast") != who.npos;
@@ -171,6 +184,7 @@ void mediaThread() {
                 if (GetTickCount64() - freshAt < 6000) { // the cover can come after the name
                     if (auto th = p.Thumbnail()) {
                         auto st = th.OpenReadAsync().get();
+                        if (!st) throw winrt::hresult_error(E_FAIL);
                         uint32_t n = uint32_t(std::min<uint64_t>(st.Size(), 16u << 20));
                         ws::Buffer b(n);
                         auto r = st.ReadAsync(b, n, ws::InputStreamOptions::None).get();
@@ -242,8 +256,13 @@ ComPtr<IAudioClient> openSpeakers(WAVEFORMATEX& f) {
 void hearingThread() {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto quiet = [] { ear.bass = ear.mid = ear.treb = 0; };
+    ULONGLONG heard = 0;
+    auto listen = [&] { // opening them takes a moment, so a gap between songs does not close them
+        if (sounding) heard = GetTickCount64();
+        return run && wanted && heard && GetTickCount64() - heard < 8000;
+    };
     while (run) {
-        if (!wanted || !sounding) { quiet(); Sleep(120); continue; }
+        if (!listen()) { quiet(); Sleep(120); continue; }
         WAVEFORMATEX f{};
         DWORD pid = ours ? playerPid.load() : 0;
         auto c = pid ? openProcess(pid, f) : nullptr;
@@ -257,10 +276,10 @@ void hearingThread() {
         double e[3]{};
         int n = 0;
         ULONGLONG beatAt = 0;
-        while (run && wanted && sounding && pid == (ours ? playerPid.load() : 0)) {
+        while (listen() && pid == (ours ? playerPid.load() : 0)) {
             UINT32 ready = 0;
             if (FAILED(cap->GetNextPacketSize(&ready))) break;
-            if (!ready) { Sleep(4); continue; }
+            if (!ready) { if (!sounding) quiet(); Sleep(4); continue; }
             BYTE* data;
             UINT32 frames;
             DWORD flags;
@@ -1196,6 +1215,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_SHOT: shot = true; return 0;
     case WM_SHOWPILL: showPill(); return 0;
+    case WM_CLOSE: hidePill(); return 0; // Alt+F4
+    case WM_LEAVE: DestroyWindow(h); return 0;
     case WM_TRACE: trace = 800; return 0;
     case WM_TIMER:
         if (w == 1) watch();
@@ -1277,7 +1298,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
     if (HWND o = FindWindowW(L"LiquidPill", nullptr)) {
         if (wcsstr(cmd, L"--shot")) PostMessageW(o, WM_SHOT, 0, 0);
         if (wcsstr(cmd, L"--trace")) PostMessageW(o, WM_TRACE, 0, 0);
-        if (wcsstr(cmd, L"--quit")) PostMessageW(o, WM_CLOSE, 0, 0);
+        if (wcsstr(cmd, L"--quit")) PostMessageW(o, WM_LEAVE, 0, 0);
         if (!wcsstr(cmd, L"--")) PostMessageW(o, WM_SHOWPILL, 0, 0);
         return 0;
     }

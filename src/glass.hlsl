@@ -47,6 +47,10 @@ float dusk(float2 p) {
     [unroll] for (int i = -1; i <= 1; i++) l += dot(desk(p + float2(i * 14.0, 0), 4.6), float3(0.2126, 0.7152, 0.0722));
     return smoothstep(0.56, 0.64, l / 3);
 }
+// What shows at `at` when the glass there leans light by `o`: each colour by its own.
+float3 seen_(float2 at, float2 o, float r) {
+    return float3(frost(at + o * 0.90, r).r, frost(at + o, r).g, frost(at + o * 1.11, r).b);
+}
 float box(float2 p, float2 half_, float r, out float2 n) {
     float2 q = abs(p) - half_ + r, m = max(q, 0);
     float l = length(m);
@@ -111,7 +115,7 @@ float4 ps(V v) : SV_Target {
     float2 bn = -g / gl;
     float bin = saturate(bd * S + 0.5) * smoothstep(0.3, 0.9, open);
     float bt = saturate(1 - bd / 17.0);
-    off += -bn * (lens(bt) * 34.0 + bt * 3.0) * bin;
+    float2 into = -bn * (lens(bt) * 34.0 + bt * 3.0);
 
     // a beat runs through the glass as a ripple
     float2 out_ = (p - home) / max(length(p - home), 1);
@@ -126,11 +130,10 @@ float4 ps(V v) : SV_Target {
     // words need a calmer ground: blur only there
     float words = smoothstep(86, 112, p.x) * (1 - smoothstep(282, 326, p.x)) * (1 - smoothstep(24, 46, abs(c.y))) * body;
     float r = 0.3 + 2.6 * words + 2.0 * t * t * t + bin * bt * bt * 2.2 + crest * 2.5;
-    float2 o = off * S, at = v.pos.xy;
-    float3 col;
-    col.r = frost(at + o * 0.90, r * S).r;
-    col.g = frost(at + o, r * S).g;
-    col.b = frost(at + o * 1.11, r * S).b;
+    float2 at = v.pos.xy;
+    float3 col = 0;
+    [branch] if (bin < 0.99) col = seen_(at, off * S, r * S);
+    [branch] if (bin > 0.01) col = lerp(col, seen_(at, (off + into) * S, r * S), bin < 0.99 ? bin : 1);
     col = col * 0.95 + 0.065 * (1 - bright);
 
     // Coloured glass: the more of it light goes through, the more colour it
